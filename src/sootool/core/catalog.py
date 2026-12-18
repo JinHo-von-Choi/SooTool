@@ -146,9 +146,9 @@ def resolve_tool(registry: ToolRegistry, name: str) -> ToolEntry:
     """이름으로 도구를 찾는다. 없으면 유사 후보를 포함한 InvalidInputError 를 낸다."""
     if not isinstance(name, str) or not name.strip():
         raise InvalidInputError("name 은 비어 있지 않은 문자열이어야 합니다.")
-    for entry in registry.list():
-        if entry.full_name == name:
-            return entry
+    entry = registry.lookup(name)
+    if entry is not None:
+        return entry
     suggestions = [hit["name"] for hit in search_tools(registry, name, limit=_SUGGESTION_SIZE)] \
         if _tokens(name) else []
     hint = f" 후보: {', '.join(suggestions)}" if suggestions else ""

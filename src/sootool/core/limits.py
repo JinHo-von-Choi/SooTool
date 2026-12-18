@@ -8,13 +8,14 @@
 """
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Any, Final
+from typing import Any, Final, Literal
 
-from sootool.core.errors import InputLimitError
+from sootool.core.errors import InputLimitError, ResponseTooLargeError
 
 _DEFAULTS: Final[dict[str, int]] = {
     "COMBINATORICS_N":        20_000,
@@ -103,25 +104,48 @@ def validate_argument_sizes(arguments: dict[str, Any]) -> None:
 # 있고, 호출할 때마다 새 ThreadPoolExecutor 를 만든다. 깊이 제한이 없으면 한 요청이
 # 16 x 16 x 16 … 형태로 스레드를 곱해 만들어 수천 스레드와 수백 MB 를 점유할 수 있다.
 # 컨텍스트 변수로 깊이를 세어 한계를 넘으면 호출을 거부한다.
-_ORCHESTRATION_DEPTH: ContextVar[int] = ContextVar(
-    "sootool_orchestration_depth", default=0,
+_ORCHESTRATION_STACK: ContextVar[tuple[str, ...]] = ContextVar(
+    "sootool_orchestration_stack", default=(),
 )
 
 
 @contextmanager
-def orchestration_scope() -> Iterator[None]:
-    """오케스트레이션(배치/파이프라인) 실행 깊이를 1 증가시키고 종료 시 복원한다.
+def orchestration_scope(kind: Literal["batch", "pipeline"]) -> Iterator[int]:
+    """실행 깊이를 제한하고, 현재 작업의 중첩 깊이를 반환한다.
 
     한도(``ORCHESTRATION_DEPTH``)를 넘으면 InputLimitError 를 낸다. 스레드로 복사되는
     컨텍스트(contextvars.copy_context) 덕분에 워커 스레드는 부모 깊이를 그대로 물려받아
     중첩 호출이 누적 깊이를 올린다.
     """
-    depth = _ORCHESTRATION_DEPTH.get()
+    stack = _ORCHESTRATION_STACK.get()
+    depth = len(stack)
     cap   = limit("ORCHESTRATION_DEPTH")
     if depth >= cap:
         raise InputLimitError("orchestration_depth", cap, depth + 1)
-    token = _ORCHESTRATION_DEPTH.set(depth + 1)
+    token = _ORCHESTRATION_STACK.set((*stack, kind))
     try:
-        yield
+        yield depth
     finally:
-        _ORCHESTRATION_DEPTH.reset(token)
+        _ORCHESTRATION_STACK.reset(token)
+
+
+def payload_limit_bytes() -> int:
+    try:
+        kb = int(os.environ.get("SOOTOOL_MAX_PAYLOAD_KB", "512"))
+    except ValueError:
+        kb = 512
+    return (kb if kb > 0 else 512) * 1024
+
+
+def json_size_bytes(response: dict[str, Any]) -> int:
+    """공백 없는 UTF-8 JSON을 전체 문자열로 복사하지 않고 크기를 계산한다."""
+    encoder = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"), default=str)
+    return sum(len(chunk.encode("utf-8")) for chunk in encoder.iterencode(response))
+
+
+def validate_batch_response(response: dict[str, Any]) -> None:
+    """각 배치의 후처리가 끝나면 영수증을 포함한 크기를 검사한다."""
+    cap = payload_limit_bytes()
+    size = json_size_bytes(response)
+    if size > cap:
+        raise ResponseTooLargeError(size, cap)

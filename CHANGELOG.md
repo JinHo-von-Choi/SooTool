@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-18
+
+REGISTRY 수치: 18 domains, 276 base tools, 10 admin policy-management tools (0.3.1 대비 도구 수 변화 없음).
+
+### Fixed
+
+- SDK의 메인 스레드와 워커가 동일한 기본 Decimal 정밀도로 계산한다. SDK를 불러오거나 도구를 실행해도 호출자의 Decimal 설정은 유지된다.
+- SDK에서 배치, 파이프라인, 분석, 영수증 검증 도구를 처음 호출할 때 참조한 계산 도메인을 자동으로 불러온다.
+- `core.batch`가 대기 후 실행한 항목에도 실행 시간 제한을 적용한다. 결과 수집이 늦어져도 시한 안에 끝난 항목은 성공으로 처리한다.
+- `core.pipeline`은 실행 중인 단계에도 전체 시한을 적용하고, 재개 후 실패한 단계의 이전 성공값을 스냅샷에서 제외한다.
+
+### Changed
+
+- 중첩 배치와 파이프라인도 상위 작업의 시한을 지킨다. 같은 프로세스에서 중첩 깊이별로 배치 워커는 최대 32개, 파이프라인 워커는 최대 16개를 공유한다.
+- `core.batch`의 최종 응답이 `SOOTOOL_MAX_PAYLOAD_KB`(기본 512KiB)를 넘으면 `response_too_large` 오류를 반환한다. 항목과 영수증을 모두 받으려면 [배치를 나누어 호출한다](docs/sdk.md#배치-나누기).
+
+### Security
+
+- `cryptography` 최소 버전은 50.0.0, `starlette` 최소 버전은 1.3.1이다. 잠금 파일에는 AnyIO, OpenTelemetry API, PyJWT, python-multipart의 보안 수정도 포함한다.
+
 ## [0.3.1] - 2026-10-30
 
 REGISTRY 수치: 18 domains, 276 base tools, 10 admin policy-management tools (0.3.0 대비 도구 수 변화 없음).

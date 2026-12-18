@@ -156,6 +156,16 @@ def test_batch_from_a_file(capsys, tmp_path):
     assert code == codes.OK and _json(out)["results"][0]["result"]["result"] == "3"
 
 
+def test_cli_oversized_batch_reports_size_on_stderr(capsys, tmp_path, monkeypatch):
+    monkeypatch.setenv("SOOTOOL_MAX_PAYLOAD_KB", "1")
+    file = tmp_path / "items.json"
+    items = [{"id": str(i), "tool": "core.add", "args": {"operands": ["1", "2"]}} for i in range(4)]
+    file.write_text(json.dumps(items), encoding="utf-8")
+    code, out, err = _run(["batch", "-f", str(file)], capsys)
+    assert code == codes.TOOL_ERROR and not out
+    assert _json(err)["error"]["code"] == "response_too_large"
+
+
 def test_pipeline_from_stdin(capsys, monkeypatch):
     import io
 

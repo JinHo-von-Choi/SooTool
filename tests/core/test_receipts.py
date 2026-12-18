@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -11,7 +12,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from sootool import server
 from sootool.core.audit import integrity_stamp, result_hash
-from sootool.core.errors import InvalidInputError
+from sootool.core.errors import InvalidInputError, SooToolError
 from sootool.core.receipts import SIGNING_KEY_ENV, sign_stamp
 from sootool.core.registry import REGISTRY
 
@@ -44,6 +45,36 @@ def _keypair(tmp_path: Path) -> tuple[Path, str]:
 
 
 # --- 스탬프 구성 ---
+
+def test_worker_and_nested_calculations_replay_on_the_main_thread():
+    args = {"operands": ["1" + "0" * 28, "1"]}
+    item = {"id": "a", "tool": "core.add", "args": args}
+    direct = _receipt("core.add", **args)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        worker = pool.submit(_receipt, "core.add", **args).result()
+    batch = REGISTRY.invoke("core.batch", items=[item])["results"][0]["result"]
+    step = REGISTRY.invoke("core.pipeline", steps=[item])["steps"]["a"]["result"]
+    for stamp in [worker, batch["_meta"]["integrity"], step["_meta"]["integrity"]]:
+        assert stamp["input_hash"] == direct["input_hash"]
+        assert stamp["result_hash"] == direct["result_hash"]
+    check = REGISTRY.invoke("sootool.verify_receipt", tool="core.add", arguments=args, receipt=worker)
+    assert check["valid"] and check["mismatches"] == []
+
+
+def test_nested_signed_batch_replay_reports_size_limit_separately(tmp_path, monkeypatch):
+    key_file, public_key = _keypair(tmp_path)
+    monkeypatch.setenv(SIGNING_KEY_ENV, str(key_file))
+    inner = [{"id": "내부", "tool": "core.add", "args": {"operands": ["2", "3"]}}]
+    args = {"items": [{"id": "outer", "tool": "core.batch", "args": {"items": inner}}]}
+    stamp = _receipt("core.batch", **args)
+    verify = dict(tool="core.batch", arguments=args, receipt=stamp, public_key_b64=public_key,
+                  require_signature=True)
+    assert REGISTRY.invoke("sootool.verify_receipt", **verify)["valid"]
+    monkeypatch.setenv("SOOTOOL_MAX_PAYLOAD_KB", "1")
+    with pytest.raises(SooToolError) as caught:
+        REGISTRY.invoke("sootool.verify_receipt", **verify)
+    assert caught.value.code == "response_too_large"
+
 
 def test_stamp_carries_tool_and_result_hash():
     stamp = _receipt()

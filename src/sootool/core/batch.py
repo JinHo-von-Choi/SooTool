@@ -1,15 +1,17 @@
 from __future__ import annotations
 
+import asyncio
 import time
-from concurrent.futures import Future, ThreadPoolExecutor, as_completed
-from concurrent.futures import TimeoutError as FuturesTimeout
+from concurrent.futures import Future
 from dataclasses import dataclass
+from functools import partial
+from queue import Empty, SimpleQueue
 from typing import Any, NotRequired, TypedDict
 
-from sootool.core.errors import SooToolError
-from sootool.core.limits import orchestration_scope
+from sootool.core.errors import ResponseTooLargeError, SooToolError
+from sootool.core.limits import json_size_bytes, orchestration_scope, payload_limit_bytes
 from sootool.core.registry import ToolRegistry
-from sootool.core.request_context import submit_with_context
+from sootool.core.request_context import WorkerCall, bounded_deadline, worker_pool
 from sootool.core.result_types import ToolResult
 
 
@@ -22,6 +24,16 @@ class ExecutionError(TypedDict):
 
     type:    str
     message: str
+    code:    NotRequired[str]
+    details: NotRequired[dict[str, Any]]
+
+
+def execution_error(exc: BaseException) -> ExecutionError:
+    error: ExecutionError = {"type": type(exc).__name__, "message": str(exc)}
+    if isinstance(exc, SooToolError):
+        error["code"] = exc.code
+        error["details"] = exc.details()
+    return error
 
 
 class BatchItemResult(TypedDict):
@@ -56,10 +68,10 @@ class BatchExecutor:
 
     def run(self, items: list[dict[str, Any]]) -> BatchResult:
         # 중첩 배치로 인한 스레드 풀 증폭을 막는다(limits.orchestration_scope).
-        with orchestration_scope():
-            return self._run(items)
+        with orchestration_scope("batch") as depth:
+            return self._run(items, depth)
 
-    def _run(self, items: list[dict[str, Any]]) -> BatchResult:
+    def _run(self, items: list[dict[str, Any]], depth: int) -> BatchResult:
         if len(items) > self.max_items:
             raise BatchLimitError(f"배치 항목 수 {len(items)} > 한도 {self.max_items}")
         ids = [it["id"] for it in items]
@@ -67,133 +79,137 @@ class BatchExecutor:
             raise ValueError("배치 항목 id 중복")
 
         started = time.monotonic()
-        workers = min(self.max_workers, max(1, len(items)))
+        if self.max_workers <= 0:
+            raise ValueError("max_workers must be greater than 0")
+        pool = worker_pool("batch", depth)
+        workers = min(self.max_workers, pool.capacity, max(1, len(items)))
+        nested = depth > 0 or any(item["tool"] == "core.batch" for item in items)
+        size_limit = payload_limit_bytes()
+        collected_bytes = 0
         results: dict[str, BatchItemResult] = {}
+        batch_deadline = bounded_deadline(started + self.batch_timeout_s)
         submitted_at: dict[str, float] = {}
-        exec_started_at: dict[str, float] = {}
+        running: dict[str, float] = {}
+        pending: dict[str, Future[Any]] = {}
+        active: set[str] = set()
+        calls: dict[str, WorkerCall] = {}
+        # 시작도 알림으로 보낸다. 대기 항목만 남은 수집기는 첫 시작 즉시 새 시한을 계산한다.
+        events: SimpleQueue[tuple[str, float | None] | None] = SimpleQueue()
 
-        # wait=False + cancel_futures=True: 타임아웃 처리 완료 후 실행 중 worker 를 분리하여
-        # pool.__exit__ 의 blocking shutdown 으로 인한 wall-clock 초과를 방지한다.
-        pool = ThreadPoolExecutor(max_workers=workers)
-        try:
-            futures: dict[Future[Any], str] = {}
+        def wake() -> None:
+            events.put(None)
 
-            def _run_item(item_id: str, tool: str, args: dict[str, Any]) -> Any:
-                """항목의 실행 시작 시각을 기록하고 도구를 호출한다.
+        def run_item(item_id: str, call: WorkerCall, tool: str, args: dict[str, Any]) -> None:
+            t0 = time.monotonic()
+            events.put((item_id, t0))
+            if t0 < batch_deadline:
+                deadline = min(batch_deadline, t0 + self.item_timeout_s)
+                call.run(deadline, lambda: self.registry.invoke_read_only(tool, **args))
 
-                item_timeout_s 는 이 시각부터 센다. 제출 시각부터 세면 워커 대기
-                시간까지 시한에 포함돼, 워커 수보다 항목이 많을 때 실제로는 빠르게
-                끝나는 항목이 대량으로 타임아웃 처리된다(ADR-020 개정).
-                """
-                exec_started_at[item_id] = time.monotonic()
-                return self.registry.invoke_read_only(tool, **args)
+        def notify_done(item_id: str, _future: Future[Any]) -> None:
+            events.put((item_id, None))
 
-            for it in items:
-                submit_t0 = time.monotonic()
-                fut = submit_with_context(pool, _run_item, it["id"], it["tool"], it.get("args", {}))
-                futures[fut] = it["id"]
-                submitted_at[it["id"]] = submit_t0
+        def record(result: BatchItemResult) -> None:
+            nonlocal collected_bytes
+            if nested:
+                collected_bytes += json_size_bytes(dict(result))
+                if collected_bytes > size_limit:
+                    raise ResponseTooLargeError(collected_bytes, size_limit, partial=True)
+            results[result["id"]] = result
 
-            # ADR-020: deterministic 경로도 as_completed 로 결과를 수집하여
-            # wall-clock 을 max(item_time) 으로 단축한다. 순차 future.result() 루프는
-            # 느린 선행 항목이 뒤따르는 빠른 항목의 결과 수집을 블로킹했다.
-            # ADR-011 invariant(응답 results 가 입력 id 순서)는 아래 ordered 구성 단계에서 유지.
-            #
-            # item_timeout_s 와 batch_timeout_s 을 모두 존중하며, 둘 중 먼저 도달한
-            # 시점에 pending future 를 타임아웃 처리하고 남은 것을 cancel 한다.
-            pending = set(futures.keys())
-            batch_deadline = started + self.batch_timeout_s
+        def record_timeout(item_id: str, reason: str, elapsed: float) -> None:
+            record({
+                "id": item_id,
+                "status": "timeout",
+                "error": {"type": "TimeoutError", "message": reason},
+                "elapsed_ms": int(elapsed * 1000),
+            })
 
-            def _elapsed_base(item_id: str) -> float:
-                """경과 시간 기준점. 실행을 시작한 항목은 실행 시작 시각, 대기 중 항목은 제출 시각."""
-                return exec_started_at.get(item_id, submitted_at[item_id])
-
-            def _finalize_timeout(fut: Future[Any], reason_ms: float, reason_key: str) -> None:
-                item_id = futures[fut]
-                t0 = _elapsed_base(item_id)
-                fut.cancel()
-                results[item_id] = {
-                    "id":         item_id,
-                    "status":     "timeout",
-                    "error":      {
-                        "type":    "TimeoutError",
-                        "message": f"{reason_key}={reason_ms}",
-                    },
-                    "elapsed_ms": int((time.monotonic() - t0) * 1000),
+        def collect(item_id: str) -> None:
+            future = pending.pop(item_id)
+            outcome = calls.pop(item_id).outcome()
+            t0 = running.pop(item_id, None)
+            start = t0 if t0 is not None else submitted_at[item_id]
+            deadline = min(batch_deadline, start + self.item_timeout_s)
+            if outcome is not None and outcome.finished < deadline:
+                result: BatchItemResult = {
+                    "id": item_id, "status": "ok", "elapsed_ms": int((outcome.finished - start) * 1000),
                 }
+                if outcome.error is None:
+                    result["result"] = outcome.value
+                else:
+                    exc = outcome.error
+                    if isinstance(exc, ResponseTooLargeError) or not isinstance(exc, (Exception, asyncio.CancelledError)):
+                        raise exc
+                    result["status"] = "timeout" if isinstance(exc, TimeoutError) else "error"
+                    result["error"] = execution_error(exc)
+                record(result)
+                return
 
-            while pending:
-                now = time.monotonic()
-                # 1) 실행이 시작된 항목 중 item_timeout_s 를 넘은 future 는 즉시 타임아웃 처리.
-                #    아직 시작되지 않은(워커 대기 중) 항목은 실행 시간이 0 이므로 이 검사에 걸리지
-                #    않는다. 대기 시간 자체는 batch_timeout_s 가 대신 구속한다.
-                expired = [
-                    fut for fut in pending
-                    if (item_id := futures[fut]) in exec_started_at
-                    and (now - exec_started_at[item_id]) >= self.item_timeout_s
-                ]
-                for fut in expired:
-                    _finalize_timeout(fut, self.item_timeout_s, "item_timeout_s")
-                    pending.discard(fut)
-                if not pending:
+            future.cancel()
+            if t0 is not None and t0 + self.item_timeout_s < batch_deadline:
+                reason = f"item_timeout_s={self.item_timeout_s}"
+            else:
+                reason = f"batch_timeout_s={self.batch_timeout_s}"
+            end = outcome.finished if outcome is not None else time.monotonic()
+            record_timeout(item_id, reason, end - start)
+
+        try:
+            while pending or len(submitted_at) < len(items):
+                # 타임아웃 처리된 항목도 워커가 실제로 끝나야 다음 작업을 제출할 수 있다.
+                while len(active) < workers and len(submitted_at) < len(items):
+                    item = items[len(submitted_at)]
+                    item_id = item["id"]
+                    call = WorkerCall()
+                    future = pool.submit(
+                        batch_deadline, run_item, item_id, call, item["tool"], item.get("args", {}),
+                        wake=wake if pending else None,
+                    )
+                    if future is None:
+                        break
+                    submitted_at[item_id] = time.monotonic()
+                    calls[item_id] = call
+                    pending[item_id] = future
+                    active.add(item_id)
+                    future.add_done_callback(partial(notify_done, item_id))
+
+                if not pending and (len(submitted_at) == len(items) or time.monotonic() >= batch_deadline):
                     break
 
-                # 2) batch_timeout 초과 검사
-                if now >= batch_deadline:
-                    for fut in list(pending):
-                        _finalize_timeout(fut, self.batch_timeout_s, "batch_timeout_s")
-                    pending.clear()
-                    break
-
-                # 3) 다음 item deadline 또는 batch deadline 중 가까운 시점까지 대기.
-                #    실행 중인 항목만 item deadline 을 갖는다. 실행 중인 항목이 하나도
-                #    없으면(모두 대기 중) batch deadline 까지 기다린다.
-                item_deadlines = [
-                    exec_started_at[futures[fut]] + self.item_timeout_s
-                    for fut in pending
-                    if futures[fut] in exec_started_at
-                ]
-                next_item_deadline = min(item_deadlines) if item_deadlines else None
-                wait_until = batch_deadline if next_item_deadline is None else min(next_item_deadline, batch_deadline)
-                wait_for = max(0.0, wait_until - now)
-
+                deadline = batch_deadline
+                if running:
+                    deadline = min(deadline, min(running.values()) + self.item_timeout_s)
                 try:
-                    done_iter = as_completed(pending, timeout=wait_for)
-                    done_fut = next(iter(done_iter))
-                except (StopIteration, FuturesTimeout):
-                    # 대기 시한 도달. 루프 재진입하여 expired 검사 재수행.
+                    # 이미 도착한 완료 알림은 수집 시각과 관계없이 워커 종료 시각으로 판정한다.
+                    event = events.get(timeout=max(0.0, deadline - time.monotonic()))
+                except Empty:
+                    # 수집기 재개가 늦어진 사이 도착한 다른 항목의 완료 알림은 다음 회차에 확인한다.
+                    if deadline >= batch_deadline:
+                        expired = list(pending)
+                    else:
+                        expired = [key for key, t0 in running.items() if t0 + self.item_timeout_s <= deadline]
+                    for key in expired:
+                        collect(key)
                     continue
 
-                pending.discard(done_fut)
-                item_id = futures[done_fut]
-                t0 = _elapsed_base(item_id)
-                try:
-                    res = done_fut.result(timeout=0)
-                    results[item_id] = {
-                        "id":         item_id,
-                        "status":     "ok",
-                        "result":     res,
-                        "elapsed_ms": int((time.monotonic() - t0) * 1000),
-                    }
-                except FuturesTimeout:
-                    results[item_id] = {
-                        "id":         item_id,
-                        "status":     "timeout",
-                        "error":      {
-                            "type":    "TimeoutError",
-                            "message": f"item_timeout_s={self.item_timeout_s}",
-                        },
-                        "elapsed_ms": int((time.monotonic() - t0) * 1000),
-                    }
-                except Exception as e:
-                    results[item_id] = {
-                        "id":         item_id,
-                        "status":     "error",
-                        "error":      {"type": type(e).__name__, "message": str(e)},
-                        "elapsed_ms": int((time.monotonic() - t0) * 1000),
-                    }
+                if event is None:
+                    continue
+                item_id, timestamp = event
+                if timestamp is None:
+                    active.discard(item_id)
+                if item_id not in pending:
+                    continue  # 시한이 지난 워커의 뒤늦은 완료
+                if timestamp is not None:
+                    running[item_id] = timestamp
+                else:
+                    collect(item_id)
         finally:
-            pool.shutdown(wait=False, cancel_futures=True)
+            pool.stop_waiting(wake)
+            for future in pending.values():
+                future.cancel()
+
+        for item_id in ids[len(submitted_at):]:
+            record_timeout(item_id, f"batch_timeout_s={self.batch_timeout_s}", 0.0)
 
         total_ms = int((time.monotonic() - started) * 1000)
 

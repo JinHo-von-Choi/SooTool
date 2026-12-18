@@ -58,7 +58,21 @@ MCP에서는 `sootool.search(query)`와 `sootool.describe(name)`이 같은 역�
 
 ### trace 분량
 
-`core.add`, `core.sub`, `core.mul`, `core.div`, `core.calc`는 `trace_level`을 받는다. `summary`(기본)는 공식·입력·출력, `full`은 중간 단계까지, `none`은 결과만 담는다. 응답이 `SOOTOOL_MAX_PAYLOAD_KB`(기본 512KB)를 넘으면 `trace.steps`를 뒤에서부터 잘라내고 `truncated: true`를 표시한다.
+`core.add`, `core.sub`, `core.mul`, `core.div`, `core.calc`는 `trace_level`을 받는다. `summary`(기본)는 공식·입력·출력, `full`은 중간 단계까지, `none`은 결과만 담는다. 단일 계산의 응답이 `SOOTOOL_MAX_PAYLOAD_KB`(기본 512KiB)를 넘으면 `trace.steps`를 뒤에서부터 잘라내고 `truncated: true`를 표시한다.
+
+### 배치 크기와 시간 제한
+
+`core.batch`는 최대 500개 항목을 받는다. 결과에 따라 500개보다 작은 배치도 응답 상한을 넘을 수 있다. 바깥 배치의 모든 결과와 `_meta`를 공백 없는 UTF-8 JSON으로 직렬화한 바이트 수를 사용한다. 전송 헤더와 CLI 출력 서식은 제외한다.
+
+상한을 넘으면 `response_too_large` 오류의 `details.actual_bytes`와 `details.limit_bytes`를 확인하고 [항목을 나누어 호출한다](sdk.md#배치-나누기). 각 묶음에는 별도의 배치 영수증이 발급된다. 기존 배치 영수증을 재검증할 때는 원래 인자를 유지하고 응답 상한을 충분히 높여야 한다.
+
+중첩 배치는 수집한 항목만으로 상한을 넘으면 즉시 중단한다. 이때 `details.partial`은 `true`이고 `actual_bytes`는 중단 시점까지 측정한 크기다.
+
+배치의 항목별 시한은 워커가 실행을 시작할 때부터 계산한다. 전체 시한에는 대기 시간도 포함한다. 한 배치의 동시 실행 수는 `max_workers`(기본 16)와 공유 풀의 상한 중 작은 값이다.
+
+파이프라인은 이전 단계의 결과를 인자에 대입하는 시간까지 포함해 단계별 시한과 전체 시한 중 이른 쪽을 적용한다. 한 단계만 시간 초과되면 그 결과에 의존하는 단계는 건너뛰고 독립적인 단계는 계속 실행한다. 전체 시한을 넘기면 해당 단계의 오류 유형은 `PipelineTimeout`이고 이후 단계는 모두 건너뛴다.
+
+배치와 파이프라인을 중첩하면 상위 작업의 시한도 적용한다. 시간 초과 뒤에 끝난 작업의 결과는 사용하지 않는다. 실행 중인 계산은 끝날 때까지 워커를 점유할 수 있다. 프로세스 안에서 중첩 깊이별로 배치는 최대 32개, 파이프라인은 최대 16개의 워커를 공유한다. 워커가 모두 사용 중이면 해당 작업의 시한까지만 빈자리를 기다린다.
 
 ### 오류
 
@@ -76,6 +90,7 @@ MCP에서는 `sootool.search(query)`와 `sootool.describe(name)`이 같은 역�
 |`domain_constraint`|값의 범위 위반(음수 금액, 특이행렬 등)|
 |`division_by_zero`|0으로 나눔|
 |`input_limit`|입력 크기 한도 초과|
+|`response_too_large`|배치 응답이 상한을 초과함. 같은 크기로 재시도하지 말고 배치를 나눈다.|
 |`policy_not_in_effect`|`as_of` 시점에 시행 중인 버전이 없음. `details`에 시행 기간 목록이 온다.|
 |`policy_not_enacted`|그 연도에 개정안만 있음. `include_proposed=true`로 다시 부를 수 있다.|
 |`policy_unavailable`, `policy_integrity`|정책 파일이 없거나 해시가 맞지 않음|

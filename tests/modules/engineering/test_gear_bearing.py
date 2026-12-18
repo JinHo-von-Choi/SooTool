@@ -29,7 +29,7 @@ class TestGearRatio:
             "engineering.gear_ratio",
             teeth_driver="60", teeth_driven="20",
         )
-        _assert_close(r["ratio"], Decimal(1) / Decimal(3), tol=Decimal("1E-30"))
+        assert r["ratio"] == "0." + "3" * 50
         assert r["direction"] == "overdrive"
 
     def test_direct(self) -> None:

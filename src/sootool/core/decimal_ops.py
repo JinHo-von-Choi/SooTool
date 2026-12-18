@@ -1,10 +1,9 @@
 from __future__ import annotations
 
-from decimal import Decimal, InvalidOperation, getcontext
+from decimal import Decimal, InvalidOperation
 
 from sootool.core.errors import DivisionByZeroError, FloatInputError, InvalidNumberError
 
-getcontext().prec = 50
 Number = Decimal | int | str
 
 
