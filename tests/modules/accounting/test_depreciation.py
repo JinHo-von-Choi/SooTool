@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from decimal import ROUND_UP, Decimal, localcontext
+from fractions import Fraction
 
 import pytest
 
@@ -313,10 +314,10 @@ class TestUnitsOfProduction:
         assert [row["depreciation"] for row in schedule[1:]] == [
             "0.100000000000000000000000000001",
         ] * 3
-        previous = Decimal(cost)
+        previous = Fraction(cost)
         for row in schedule:
-            expense = Decimal(row["depreciation"])
-            book_value = Decimal(row["book_value_end"])
+            expense = Fraction(row["depreciation"])
+            book_value = Fraction(row["book_value_end"])
             assert previous - expense == book_value
             assert expense >= 0 and book_value >= 0
             previous = book_value

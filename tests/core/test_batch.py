@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import asyncio
+import threading
 import time
+from queue import Empty, SimpleQueue
 
 import pytest
 
+from sootool.core import batch, request_context
 from sootool.core.batch import BatchExecutor, BatchLimitError
 from sootool.core.registry import ToolRegistry
 
@@ -121,7 +125,7 @@ def test_batch_non_deterministic_flag():
 def test_batch_deterministic_wall_clock_bounded_by_max_item(monkeypatch: pytest.MonkeyPatch) -> None:
     """ADR-020 회귀 테스트.
 
-    deterministic=True 경로에서도 as_completed 기반 수집으로 wall-clock 이
+    deterministic=True 경로에서도 완료 알림을 바로 수집해 wall-clock 이
     max(item_time) 수준에 근접해야 한다. 특히 가장 느린 item 이 입력 id 기준
     앞쪽에 있어도, 뒤따르는 빠른 item 들의 수집이 선행 item 의 완료를 기다리지
     않아야 한다.
@@ -131,7 +135,7 @@ def test_batch_deterministic_wall_clock_bounded_by_max_item(monkeypatch: pytest.
         registry=r, max_items=100, item_timeout_s=5.0, batch_timeout_s=30.0, deterministic=True,
     )
     # 첫 item 은 0.3s, 나머지 9개는 0.05s. 순차 수집이라면 wall-clock >= 0.3 + 9*0.05 = 0.75s.
-    # as_completed 수집이라면 wall-clock ~= max(0.3, 0.05*ceil(9/workers))
+    # 병렬 수집이라면 wall-clock ~= max(0.3, 0.05*ceil(9/workers))
     items = [{"id": "slow", "tool": "t.slow", "args": {"seconds": 0.3}}]
     items += [
         {"id": f"fast-{i}", "tool": "t.slow", "args": {"seconds": 0.05}}
@@ -205,6 +209,149 @@ def test_batch_item_timeout_still_fires_for_a_genuinely_slow_item() -> None:
     out = ex.run(items=[{"id": "s", "tool": "t.slow", "args": {"seconds": 3.0}}])
     assert out["results"][0]["status"] == "timeout"
     assert out["results"][0]["error"]["message"] == "item_timeout_s=0.2"
+
+
+@pytest.mark.parametrize(("times", "statuses"), [
+    ((0.16, 0.16), ["timeout", "timeout"]),
+    ((0.16, 0.005), ["timeout", "ok"]),
+    ((0.005, 0.16), ["ok", "timeout"]),
+])
+def test_batch_tracks_each_start_on_a_single_worker(times, statuses):
+    ex = BatchExecutor(_make_registry(), max_workers=1, item_timeout_s=0.05, batch_timeout_s=1)
+    out = ex.run([
+        {"id": str(i), "tool": "t.slow", "args": {"seconds": t}}
+        for i, t in enumerate(times)
+    ])
+    assert [r["id"] for r in out["results"]] == ["0", "1"]
+    assert [r["status"] for r in out["results"]] == statuses
+    assert out["count_timeout"] == statuses.count("timeout")
+    assert out["count_ok"] + out["count_error"] + out["count_timeout"] == 2
+
+
+def test_batch_counts_worker_time_even_if_collector_is_delayed(monkeypatch):
+    submit = request_context.submit_with_context
+
+    def delayed_submission(*args, **kwargs):
+        future = submit(*args, **kwargs)
+        future.result(timeout=1)
+        time.sleep(0.1)
+        return future
+
+    monkeypatch.setattr(request_context, "submit_with_context", delayed_submission)
+    out = BatchExecutor(_make_registry(), item_timeout_s=0.05).run([
+        {"id": "done", "tool": "t.add", "args": {"a": "1", "b": "2"}},
+    ])
+    assert out["count_ok"] == 1
+    assert out["results"][0]["elapsed_ms"] < 50
+
+
+def test_cancelled_worker_is_reported_as_an_error():
+    registry = _make_registry()
+
+    @registry.tool(namespace="t", name="cancel")
+    def cancel():
+        raise asyncio.CancelledError("cancelled")
+
+    out = BatchExecutor(registry, item_timeout_s=0.2).run([{"id": "x", "tool": "t.cancel"}])
+    assert out["count_error"] == 1 and out["count_timeout"] == 0
+    assert out["results"][0]["error"] == {"type": "CancelledError", "message": "cancelled"}
+
+
+def test_batch_keeps_result_before_future_notifies_collector(monkeypatch):
+    submit = request_context.submit_with_context
+    release = threading.Event()
+    returned = threading.Event()
+
+    def delayed_return(pool, fn, *args):
+        def run(*worker_args):
+            result = fn(*worker_args)
+            returned.set()
+            release.wait(timeout=2)
+            return result
+
+        return submit(pool, run, *args)
+
+    monkeypatch.setattr(request_context, "submit_with_context", delayed_return)
+    try:
+        out = BatchExecutor(_make_registry(), item_timeout_s=0.1).run([
+            {"id": "x", "tool": "t.add", "args": {"a": "1", "b": "2"}},
+        ])
+        assert returned.wait(timeout=1)
+        assert out["count_ok"] == 1
+        assert out["results"][0]["result"]["result"] == "3"
+    finally:
+        release.set()
+
+
+def test_batch_stops_submitting_after_deadline(monkeypatch):
+    submit = request_context.submit_with_context
+    submitted = []
+
+    def delayed_submit(pool, fn, item_id, *args):
+        submitted.append(item_id)
+        future = submit(pool, fn, item_id, *args)
+        future.result(timeout=1)
+        time.sleep(0.1)
+        return future
+
+    monkeypatch.setattr(request_context, "submit_with_context", delayed_submit)
+    out = BatchExecutor(_make_registry(), batch_timeout_s=0.05).run([
+        {"id": str(i), "tool": "t.add", "args": {"a": "1", "b": "2"}} for i in range(3)
+    ])
+    assert submitted == ["0"]
+    assert [r["status"] for r in out["results"]] == ["ok", "timeout", "timeout"]
+    assert out["count_timeout"] == 2
+
+
+def test_batch_late_result_excludes_collector_delay(monkeypatch):
+    submit = request_context.submit_with_context
+
+    def delayed_submit(*args):
+        future = submit(*args)
+        future.result(timeout=1)
+        time.sleep(0.3)
+        return future
+
+    monkeypatch.setattr(request_context, "submit_with_context", delayed_submit)
+    out = BatchExecutor(_make_registry(), item_timeout_s=0.05).run([
+        {"id": "slow", "tool": "t.slow", "args": {"seconds": 0.1}},
+    ])
+    item = out["results"][0]
+    assert item["status"] == "timeout"
+    assert item["elapsed_ms"] <= out["total_time_ms"] - 250
+
+
+def test_batch_expiry_does_not_discard_a_later_completion(monkeypatch):
+    registry = _make_registry()
+    release = threading.Event()
+    submit = request_context.submit_with_context
+
+    @registry.tool(namespace="t", name="wait")
+    def wait():
+        assert release.wait(timeout=2)
+        return {"result": "done"}
+
+    def staggered_submit(pool, fn, item_id, *args):
+        if item_id == "second":
+            time.sleep(0.1)
+        return submit(pool, fn, item_id, *args)
+
+    class DelayedQueue(SimpleQueue):
+        def get(self, *args, **kwargs):
+            try:
+                return super().get(*args, **kwargs)
+            except Empty:
+                # 첫 시한 직후 둘째 작업을 끝내고, 수집기는 둘째 시한 뒤에 재개한다.
+                release.set()
+                time.sleep(0.2)
+                raise
+
+    monkeypatch.setattr(batch, "SimpleQueue", DelayedQueue)
+    monkeypatch.setattr(request_context, "submit_with_context", staggered_submit)
+    out = BatchExecutor(registry, item_timeout_s=0.25, batch_timeout_s=2).run([
+        {"id": name, "tool": "t.wait"} for name in ("first", "second")
+    ])
+    assert [r["status"] for r in out["results"]] == ["timeout", "ok"]
 
 
 def test_batch_timeout_still_bounds_items_that_never_started() -> None:

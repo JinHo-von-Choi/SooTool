@@ -67,6 +67,41 @@ reveal_type(tax.kr_income(taxable_income=1, year=2026)["tax"])   # str
 4. 여러 시나리오는 파이썬 반복문으로 부르거나 `core.batch(items=[...])`를 쓴다. 앞 결과를 뒤 입력에 넘길 때는 변수로 이어도 되고, 하나의 영수증으로 남기고 싶으면 `core.pipeline`으로 묶는다.
 5. 감사가 필요하면 `_meta.integrity`를 저장해 두고 `sootool receipt verify`나 `sootool.verify_receipt`로 재실행 검증한다. `SOOTOOL_RECEIPT_KEY_FILE`에 ed25519 개인 키 파일을 지정하면 영수증에 서명이 붙는다.
 
+## 배치 나누기
+
+다른 도메인을 참조하는 배치와 파이프라인은 첫 호출에 필요한 도구를 불러온다. 다음 예시는 응답이 상한을 넘을 때만 묶음을 반으로 나누고, 입력 순서대로 각 묶음의 결과와 영수증을 보관한다.
+
+```python
+from sootool.core.errors import ResponseTooLargeError
+from sootool.sdk import core
+
+
+def run_batches(items):
+    try:
+        yield core.batch(items=items)
+    except ResponseTooLargeError:
+        if len(items) <= 1:
+            raise
+        middle = len(items) // 2
+        yield from run_batches(items[:middle])
+        yield from run_batches(items[middle:])
+
+
+items = [
+    {"id": str(i), "tool": "tax.kr_income",
+     "args": {"taxable_income": "50000000", "year": 2026}}
+    for i in range(200)
+]
+batches = list(run_batches(items))
+rows = [row for batch in batches for row in batch["results"]]
+```
+
+초과한 묶음은 나누어 다시 계산한다. 항목 하나만으로도 상한을 넘으면 해당 도구가 지원하는 경우 `trace_level="none"`을 지정하거나 실행 환경의 `SOOTOOL_MAX_PAYLOAD_KB`를 조정한다.
+
+## Decimal 계산 환경
+
+도구 호출은 기본 정밀도 50자리의 독립된 Decimal 환경에서 실행된다. 도구에 지정한 반올림과 정밀도 옵션은 그대로 적용된다. 호출자의 Decimal 설정은 성공과 실패 모두에서 유지된다. 이전에 낮은 정밀도로 발급된 영수증은 재계산 결과가 달라지면 `result_hash`가 일치하지 않을 수 있다.
+
 ## MCP와의 차이
 
 |항목|MCP|SDK|

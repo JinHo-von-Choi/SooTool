@@ -1,21 +1,20 @@
 from __future__ import annotations
 
+import asyncio
 import re
 import threading
 import time
 import uuid
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor
-from concurrent.futures import TimeoutError as FuturesTimeout
 from dataclasses import dataclass
 from graphlib import CycleError, TopologicalSorter
 from typing import Any, NotRequired, TypedDict
 
-from sootool.core.batch import ExecutionError
+from sootool.core.batch import ExecutionError, execution_error
 from sootool.core.errors import DomainConstraintError, SooToolError
 from sootool.core.limits import limit, orchestration_scope
 from sootool.core.registry import ToolRegistry
-from sootool.core.request_context import submit_with_context
+from sootool.core.request_context import WorkerCall, bounded_deadline, worker_pool
 from sootool.core.result_types import ToolResult
 
 # Non-recursive linear scanner, single finditer, no nested quantifiers.
@@ -27,7 +26,6 @@ _SNAPSHOT_TTL_S: float = 600.0  # 10 minutes
 
 _PIPELINE_SNAPSHOTS: OrderedDict[str, dict[str, Any]] = OrderedDict()
 _SNAPSHOT_LOCK = threading.Lock()
-
 
 class CircularDependencyError(SooToolError):
     pass
@@ -162,11 +160,6 @@ class PipelineExecutor:
     pipeline_timeout_s: float = 30.0
 
     def run(self, steps: list[dict[str, Any]]) -> PipelineResult:
-        # 중첩 배치/파이프라인으로 인한 스레드 풀 증폭을 막는다.
-        with orchestration_scope():
-            return self._run(steps)
-
-    def _run(self, steps: list[dict[str, Any]]) -> PipelineResult:
         if len(steps) > self.max_steps:
             raise DomainConstraintError(
                 f"파이프라인 step 수 {len(steps)} > max_steps {self.max_steps}"
@@ -210,20 +203,28 @@ class PipelineExecutor:
         from_step: str | None = None,
     ) -> PipelineResult:
         started = time.monotonic()
+        pipeline_deadline = bounded_deadline(started + self.pipeline_timeout_s)
         step_results: dict[str, PipelineStepResult] = {}
-        completed: dict[str, dict[str, Any]] = dict(seed_completed or {})
-
-        # Determine which steps to skip (already completed via resume)
-        skip_ids: set[str] = set()
+        completed: dict[str, dict[str, Any]] = {}
         if from_step is not None and seed_completed is not None:
-            # Skip all steps that are already in seed_completed AND come before from_step in order
-            from_step_idx = order.index(from_step)
-            for i, step_id in enumerate(order):
-                if i < from_step_idx and step_id in seed_completed:
-                    skip_ids.add(step_id)
+            # 재실행 구간이 실패하더라도 이전 실행의 성공값이 새 스냅샷에 남지 않게 한다.
+            for sid in order[:order.index(from_step)]:
+                if sid in seed_completed:
+                    completed[sid] = seed_completed[sid]
 
-        pool = ThreadPoolExecutor(max_workers=1)
-        try:
+        def run_step(
+            tool: str, args: dict[str, Any], inputs: dict[str, dict[str, Any]], deadline: float,
+        ) -> Any:
+            if time.monotonic() >= deadline:
+                raise TimeoutError
+            resolved_args = _resolve_refs(args, inputs)
+            if time.monotonic() >= deadline:
+                raise TimeoutError
+            return self.registry.invoke_read_only(tool, **resolved_args)
+
+        # 최초 실행과 재개에 동일한 중첩 한도와 워커 상한을 적용한다.
+        with orchestration_scope("pipeline") as depth:
+            workers = worker_pool("pipeline", depth)
             pipeline_deadline_hit = False
 
             for step_id in order:
@@ -243,7 +244,7 @@ class PipelineExecutor:
                     continue
 
                 # Check pipeline-level deadline before executing this step
-                if (time.monotonic() - started) >= self.pipeline_timeout_s:
+                if time.monotonic() >= pipeline_deadline:
                     pipeline_deadline_hit = True
                     step_results[step_id] = {
                         "id":    step_id,
@@ -257,7 +258,7 @@ class PipelineExecutor:
                     }
                     continue
 
-                if step_id in skip_ids:
+                if step_id in completed:
                     # Reuse seeded result
                     step_results[step_id] = {
                         "id":         step_id,
@@ -276,8 +277,7 @@ class PipelineExecutor:
                 deps_failed = [
                     d for d in by_id
                     if d in graph[step_id]
-                    and (step_results[d]["status"] if d in step_results else None) != "ok"
-                    and d not in skip_ids
+                    and d not in completed
                 ]
                 if deps_failed:
                     step_results[step_id] = {
@@ -289,42 +289,51 @@ class PipelineExecutor:
                     continue
 
                 try:
-                    resolved_args = _resolve_refs(step.get("args", {}), completed)
                     t0 = time.monotonic()
-                    fut = submit_with_context(pool, self.registry.invoke_read_only, step["tool"], **resolved_args)
-                    try:
-                        res = fut.result(timeout=self.step_timeout_s)
-                    except FuturesTimeout:
-                        fut.cancel()
+                    step_deadline = t0 + self.step_timeout_s
+                    deadline = min(pipeline_deadline, step_deadline)
+                    call = WorkerCall()
+                    fut = workers.submit(
+                        deadline, call.run, deadline, run_step, step["tool"], step.get("args", {}), completed.copy(), deadline,
+                    )
+                    outcome = call.outcome(deadline) if fut is not None else None
+                    if outcome is None or outcome.finished >= deadline:
+                        if fut is not None:
+                            fut.cancel()
+                        pipeline_deadline_hit = pipeline_deadline <= step_deadline
+                        end = outcome.finished if outcome is not None else time.monotonic()
                         step_results[step_id] = {
                             "id":    step_id,
                             "tool":  step["tool"],
                             "status": "timeout",
                             "error": {
-                                "type":    "TimeoutError",
-                                "message": f"step_timeout_s={self.step_timeout_s}",
+                                "type": "PipelineTimeout" if pipeline_deadline_hit else "TimeoutError",
+                                "message": (
+                                    f"pipeline_timeout_s={self.pipeline_timeout_s}" if pipeline_deadline_hit
+                                    else f"step_timeout_s={self.step_timeout_s}"
+                                ),
                             },
-                            "elapsed_ms": int((time.monotonic() - t0) * 1000),
+                            "elapsed_ms": int((end - t0) * 1000),
                         }
                         continue
+                    if outcome.error is not None:
+                        raise outcome.error
+                    res, finished = outcome.value, outcome.finished
                     step_results[step_id] = {
                         "id":         step_id,
                         "tool":       step["tool"],
                         "status":     "ok",
                         "result":     res,
-                        "elapsed_ms": int((time.monotonic() - t0) * 1000),
+                        "elapsed_ms": int((finished - t0) * 1000),
                     }
                     completed[step_id] = {"result": res}
-                except Exception as e:
+                except (Exception, asyncio.CancelledError) as e:
                     step_results[step_id] = {
                         "id":    step_id,
                         "tool":  step["tool"],
-                        "status": "error",
-                        "error": {"type": type(e).__name__, "message": str(e)},
+                        "status": "timeout" if isinstance(e, TimeoutError) else "error",
+                        "error": execution_error(e),
                     }
-        finally:
-            pool.shutdown(wait=False, cancel_futures=True)
-
         total_ms = int((time.monotonic() - started) * 1000)
         all_ok  = all(r["status"] == "ok" for r in step_results.values())
         any_ok  = any(r["status"] == "ok" for r in step_results.values())

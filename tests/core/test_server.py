@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from decimal import Decimal
 
+import pytest
+
 
 def test_server_exposes_core_add():
     import sootool.server  # noqa: F401, triggers _register_core_tools() side-effect
@@ -141,6 +143,37 @@ def test_payload_limit_truncates(monkeypatch):
 
     result = _enforce_payload_limit(response)
     assert result.get("truncated") is True
+
+
+@pytest.mark.parametrize("extra", [-1, 0, 1])
+def test_batch_limit_includes_utf8_metadata_at_the_exact_boundary(monkeypatch, extra):
+    import json
+
+    from sootool.core.errors import SooToolError
+    from sootool.core.registry import ToolRegistry
+
+    monkeypatch.setenv("SOOTOOL_MAX_PAYLOAD_KB", "1")
+    registry = ToolRegistry()
+
+    @registry.tool(namespace="core", name="batch")
+    def batch():
+        return {"results": []}
+
+    def add_metadata(result, name):
+        return {**result, "_meta": {"label": "한글", "padding": padding}}
+
+    registry.register_post_processor(add_metadata)
+    padding = ""
+    base = json.dumps(add_metadata(batch(), "core.batch"), ensure_ascii=False, separators=(",", ":"))
+    padding = "x" * (1024 + extra - len(base.encode()))
+    if extra <= 0:
+        assert registry.invoke("core.batch")["_meta"]["padding"] == padding
+    else:
+        with pytest.raises(SooToolError) as caught:
+            registry.invoke("core.batch")
+        assert caught.value.code == "response_too_large"
+        assert caught.value.details() == {"limit_bytes": 1024, "actual_bytes": 1025}
+        assert caught.value.retryable is False
 
 
 def test_payload_limit_no_truncation_when_small():

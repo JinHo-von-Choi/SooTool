@@ -3,7 +3,7 @@
 설계 결정과 그 이유를 결정 순서대로 적는다. 뒤의 결정이 앞의 결정을 바꾼 경우 해당 항목에 표시한다. 현재 동작의 요약은 [README](../README.md)와 [사용자 가이드](user_guide.md)를 본다.
 
 ## ADR-001: Decimal 의무화, float 금지
-계산 경로에는 Decimal만 흐른다. 내부에서 float를 Decimal로 바꿀 때는 `D(x, allow_float=True)`로 명시한다. 외부 입력의 JSON 숫자 처리는 ADR-025를 따른다.
+레지스트리는 도구 호출마다 정밀도 50자리, 기본 반올림 `ROUND_HALF_EVEN`인 Decimal 지역 컨텍스트를 만든다. 메인 스레드와 워커의 기본 계산 조건은 같으며 호출자의 설정을 보존한다. 도구별 정밀도와 반올림은 해당 도구의 규칙을 따른다. float64와 mpmath 연산은 ADR-008에 따른다.
 사유: 회계·금융에서 0.1+0.2=0.30000000000000004 유형 오류 근절.
 
 ## ADR-002: 반올림 정책 명시
@@ -69,8 +69,9 @@ uv는 resolve 속도·재현성에서 우수.
   - `none`: result만
   - `summary`: inputs, output, formula (steps 생략)
   - `full`: 전체 steps 포함
-- 환경변수 `SOOTOOL_MAX_PAYLOAD_KB=512` 초과 시 tail 절단 + `truncated: true` 플래그.
-- 배치 응답은 per-item `trace_level` override 지원.
+- 기본 상한은 512KiB이며 `SOOTOOL_MAX_PAYLOAD_KB`로 조정한다. 사칙연산과 `core.calc`는 긴 `trace.steps`를 끝에서부터 줄이고 `truncated: true`로 표시한다.
+- `core.batch`는 후처리가 끝난 배치 전체를 공백 없는 UTF-8 JSON 조각으로 인코딩해 크기를 합산한다. 모든 항목과 영수증을 포함하며 전송 헤더와 출력 서식은 제외한다. 상한과 같은 크기는 허용한다. 중첩 배치는 수집한 항목의 합계만으로 상한을 넘기면 즉시 중단하고 `details.partial`을 표시한다.
+- 하위 결과를 수정하면 발급한 영수증과 내용이 어긋날 수 있다. 상한을 넘으면 `response_too_large`로 실제 크기와 상한을 알려 호출자가 항목을 나누도록 한다.
 
 ## ADR-011: Determinism 기본값
 동일 입력 → 동일 출력 보장을 1급 원칙으로 강제.
@@ -195,20 +196,14 @@ CI(`.github/workflows/ci.yml`의 Tool count single source guard step)는 REGISTR
 
 이 규범을 변경하려면 ADR-019 개정이 선행되어야 한다.
 
-## ADR-020: core.batch deterministic 재정렬 전략
+## ADR-020: 배치 실행 시한과 반환 순서
 
-결정:
-- `BatchExecutor.run(deterministic=True)` 경로의 결과 수집 루프를 순차 `future.result()` 블록킹 방식에서 `concurrent.futures.as_completed` 기반 수집 + 입력 id 순 재정렬로 전환한다.
-- ADR-011 결정론 invariant(응답 `results` 배열이 입력 `items` 의 id 순서) 를 유지하되, wall-clock 은 `max(item_time)` 에 근접하도록 단축한다. 느린 선행 항목이 뒤따르는 빠른 항목의 결과 수집을 블로킹하지 않는다.
-- `item_timeout_s` 와 `batch_timeout_s` 두 시한을 모두 존중한다. **`item_timeout_s` 는 항목의 실행 시간을 구속한다**(2026-10-30 개정). 워커가 실행을 시작한 시각(`exec_started_at`)을 저장하고, 루프 매 반복에서 `now - exec_started_at >= item_timeout_s` 인 future 를 즉시 타임아웃 처리한다. 아직 실행이 시작되지 않은(워커 대기 중) 항목은 실행 시간이 0 이므로 이 검사에 걸리지 않으며, 그 대기 시간은 `batch_timeout_s` 가 대신 구속한다. 총 경과가 `batch_timeout_s` 를 초과하면 남은 pending 전체를 타임아웃으로 일괄 종결한다.
-- 타임아웃 처리된 항목의 워커 스레드는 중단할 수 없다. Python 은 실행 중인 스레드를 강제 종료할 수 없고 `fut.cancel()` 은 대기 중인 항목만 취소하기 때문이다. 따라서 보장되는 것은 **응답의 wall-clock** 이며, 포기된 워커는 도구가 스스로 반환할 때까지 백그라운드에서 계속 돈다. 이 한계를 감추지 않기 위해 `elapsed_ms` 는 실행 시작 시각 기준(실행 전에 타임아웃된 항목은 제출 시각 기준)으로 보고하고, 응답에는 모든 항목의 결과를 빠짐없이 담는다.
-- `deterministic=False` 경로는 이전과 동일하게 완료 순서로 노출하고 응답에 `non_deterministic=True` 플래그를 강제한다. 두 경로 모두 `as_completed` 를 공유하므로 코드 중복을 제거한다.
+워커는 각 항목의 실행 시작과 완료를 단조 시계로 기록해 수집기에 알린다. 수집기는 알림을 받거나 다음 시한에 도달할 때까지 기다린다. 대기 항목만 남아 있다가 워커가 새 작업을 시작하면 그 항목의 시한을 즉시 반영한다.
 
-사유:
-- 기존 순차 `future.result()` 루프는 ThreadPoolExecutor 의 병렬 제출 이점을 수집 단계에서 희석했다. 예를 들어 50개 항목 중 첫 항목만 5초 소요·나머지 49개는 0.1초인 배치에서, 기존 구조는 첫 항목 완료까지 5초 블로킹 후에야 뒤쪽 이미 완료된 항목들을 수집했다. 새 구조는 빠른 항목들을 완료 즉시 수집하므로 동일 배치의 wall-clock 이 `max(item_time)` 수준으로 수렴한다.
-- ADR-011 의 결정론 약속은 응답 `results` 의 인덱스 순서에만 의존한다. 수집 순서를 변경해도 최종 재정렬 단계에서 입력 id 순으로 복원하면 invariant 는 보존된다. 회귀 테스트 `test_batch_deterministic_order_independent_of_completion` 이 이 성질을 감시한다.
-- `item_timeout_s` 를 루프 내 명시적 polling 으로 처리하면 개별 항목의 취소 가능성을 유지하면서도 `as_completed` 의 timeout 파라미터(배치 단위) 와 충돌하지 않는다. 추가적인 회귀 테스트 `test_batch_deterministic_wall_clock_bounded_by_max_item` 이 느린 선행 항목 시나리오에서 wall-clock 상한을 감시한다.
-- `item_timeout_s` 의 기준을 제출 시각에서 실행 시작 시각으로 옮긴 이유: 이전 구현은 워커 대기 시간을 시한에 포함했다. 항목 수가 워커 수보다 많으면 뒤쪽 항목은 실제로는 milliseconds 만에 끝나더라도 대기 시간만으로 타임아웃 처리됐다. 기본값(`max_workers=16`, `item_timeout_s=10`, 항목당 1초, 500항목)에서는 전체 항목의 약 3분의 2 가 가짜 타임아웃이 되어 `core.batch` 가 사실상 unusable 이었다. 회귀 테스트 `test_batch_item_timeout_excludes_queue_wait` 가 이 계약을 감시한다.
+- `item_timeout_s`는 워커의 실제 실행 시간에만 적용한다. 대기 시간은 `batch_timeout_s`에 포함한다.
+- 시한이 서로 다른 항목은 각각의 종료 시각으로 판정한다. 수집기가 늦게 깨어나도 기다리던 시한까지만 만료 처리하고 다음 항목의 완료 알림을 확인한다. 시한 안에 워커가 `CancelledError`로 끝나면 해당 항목은 `error`다.
+- `deterministic=True`이면 수집한 결과를 입력 ID 순서로 돌려준다. `False`이면 수집 순서를 유지하고 `non_deterministic: true`를 표시한다.
+- 전체 시한이 지나면 새 항목을 제출하지 않는다. 미제출 항목은 실행 시간 0으로 시간 초과 처리하고, 대기 중인 작업은 취소한다. 실행 중인 워커의 종료는 기다리지 않는다.
 
 ## ADR-021: 결정적 재현성 인증 필드 (_meta.integrity)
 
@@ -261,11 +256,12 @@ R1. 릴리스 게이트 (Release Gate)
 - 릴리스 절차는 `docs/release.md` 에 명문화된다.
 
 R2. 시간 축 계약 (Timeout Contracts)
-- 다음 계약은 `tests/core/test_timeout_contracts.py` 의 7 테스트 케이스로 실제 wall-clock 구속을 증명해야 한다.
+- 실행 시한은 `tests/core/test_timeout_contracts.py`에서 검사한다.
   - `BatchExecutor.batch_timeout_s`, batch 수준 wall-clock 상한.
   - `BatchExecutor.item_timeout_s`, 개별 아이템 wall-clock 상한.
-  - `PipelineExecutor.step_timeout_s`, step 수준 wall-clock 상한.
-  - `PipelineExecutor.pipeline_timeout_s`, 파이프라인 수준 wall-clock 상한(초과 시 후속 step 은 `status="skipped"` + `error.type="PipelineTimeout"`).
+  - `PipelineExecutor.step_timeout_s`는 이전 단계의 결과를 참조하는 인자 해석부터 도구 실행까지 적용된다. 인자 해석 중 시한을 넘기면 도구를 호출하지 않는다. 단계는 순서대로 제출하고, 시한을 넘긴 워커가 실행 중이면 다른 워커가 독립적인 후속 단계를 맡는다.
+  - 두 실행기는 워커의 종료 시각과 반환값 또는 예외를 함께 기록한다. 완료 알림이 늦더라도 워커가 기록한 시각으로 시한을 판정한다. 시한 안에 발생한 `asyncio.CancelledError`는 해당 항목이나 단계의 오류로 처리한다.
+  - `PipelineExecutor.pipeline_timeout_s`는 인자 해석과 마지막 단계를 포함한다. 단계별 시한과 전체 시한 중 먼저 도달한 시각까지만 기다린다. 전체 시한에 걸린 단계는 `timeout`, 이후 단계는 `skipped`이며 오류 유형은 `PipelineTimeout`이다. 재개할 때는 재실행 지점보다 앞선 성공값만 재사용한다.
   - `symbolic/_bridge._EVAL_TIMEOUT_S`, 메인 스레드 SIGALRM 경로와 비메인 스레드 `ThreadPoolExecutor` watchdog 경로 양쪽에서 강제.
 - 실행 계약 변경이 필요하면 해당 테스트 파일의 tolerance(`SOOTOOL_TIMEOUT_TOLERANCE`) 와 본 ADR 을 함께 개정한다.
 
@@ -364,6 +360,7 @@ R3. Optional Extras 매트릭스 (Optional Extras Matrix)
 ## ADR-028: 라이브러리 인터페이스(SDK)와 결과 스키마
 
 결정:
+- 전역 레지스트리는 도구 이름을 조회할 때 `NAMESPACE_MODULES`에 등록된 도메인만 불러온다. SDK의 배치·파이프라인·분석·영수증 검증에도 같은 조회 규칙을 적용한다. 별도로 만든 레지스트리는 자체 등록 도구만 사용한다.
 - `sootool.sdk` 는 MCP 서버를 거치지 않고 같은 도구를 파이썬 함수로 호출한다. 호출은 `REGISTRY.invoke` 단일 경로를 거치므로 결과, 영수증(`_meta.integrity`), 정책 `as_of`, 오류(`SooToolError` 예외)가 MCP 와 같다.
 - 서버와 SDK 가 공유하는 실행 기반(핵심 도구 등록, 힌트·영수증 후처리, 도메인 모듈 로드)을 `sootool.runtime` 으로 분리했다. 이 모듈은 `mcp` 패키지를 가져오지 않는다. SDK 는 네임스페이스를 처음 쓸 때 해당 도메인만 불러온다(첫 호출까지 약 0.35~0.5초, MCP 서버 전체 기동 약 1.7~2.0초, 개발 환경 실측).
 - 숫자 인자는 문자열 숫자를 받는 파라미터에서만 정수, Decimal, 부동소수를 받아 문자열로 바꾼다(`sootool.core.coerce` 를 MCP 경계와 공유). 부동소수는 `_meta.input_coerced` 로 알린다. `year: int` 같은 타입 지정 파라미터와 중첩 호출 인자(`core.batch` 의 `args`)는 바꾸지 않는다.

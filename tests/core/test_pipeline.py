@@ -7,6 +7,8 @@ from sootool.core.pipeline import (
     CircularDependencyError,
     PipelineExecutor,
     UnresolvedReferenceError,
+    get_pipeline_snapshot,
+    resume_pipeline,
 )
 from sootool.core.registry import ToolRegistry
 
@@ -95,6 +97,28 @@ def test_pipeline_rejects_too_many_steps():
         ex.run(steps=steps)
 
 
+def test_resumed_snapshot_does_not_keep_a_failed_steps_previous_value():
+    registry = _make_registry()
+    fail = False
+
+    @registry.tool(namespace="t", name="retry")
+    def retry():
+        if fail:
+            raise RuntimeError("unavailable")
+        return {"result": "3"}
+
+    original = PipelineExecutor(registry).run([
+        {"id": "first", "tool": "t.retry"},
+        {"id": "next", "tool": "t.mul", "args": {"a": "${first.result.result}", "b": "2"}},
+    ])
+    assert original["status"] == "ok"
+    fail = True
+    resumed = resume_pipeline(original["pipeline_id"], "first", registry)
+    assert resumed["steps"]["next"]["status"] == "skipped"
+    snapshot = get_pipeline_snapshot(resumed["pipeline_id"])
+    assert snapshot is not None and snapshot["completed"] == {}
+
+
 def test_pipeline_resume_reuses_completed_steps():
     """After a successful run, resume(pipeline_id, 'step2') re-executes from step2
     but reuses predecessor results stored in the snapshot."""
@@ -115,7 +139,6 @@ def test_pipeline_resume_reuses_completed_steps():
     assert out["steps"]["step2"]["result"]["result"] == "30"
     assert out["steps"]["step3"]["result"]["result"] == "31"
 
-    from sootool.core.pipeline import resume_pipeline
     resumed = resume_pipeline(pipeline_id, "step2", r)
 
     # step1 should be reused (not re-executed), step2 and step3 re-executed

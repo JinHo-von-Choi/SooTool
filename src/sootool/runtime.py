@@ -8,8 +8,8 @@ mcp 패키지를 가져오지 않으므로 가져오는 비용이 작다.
 """
 from __future__ import annotations
 
+import functools
 import json
-import os
 from decimal import Decimal
 from typing import Any, NotRequired, cast
 
@@ -23,6 +23,7 @@ from sootool.core.decimal_ops import div as d_div
 from sootool.core.decimal_ops import mul as d_mul
 from sootool.core.decimal_ops import sub as d_sub
 from sootool.core.engines import engine_of
+from sootool.core.limits import payload_limit_bytes
 from sootool.core.pipeline import PipelineExecutor, PipelineResult, resume_pipeline
 from sootool.core.receipts import sign_stamp
 from sootool.core.registry import REGISTRY
@@ -93,8 +94,7 @@ def _enforce_payload_limit(response: dict[str, Any]) -> dict[str, Any]:
     If still over limit after stripping all steps, removes trace entirely and
     sets response["truncated"] = True.
     """
-    limit_kb = int(os.environ.get("SOOTOOL_MAX_PAYLOAD_KB", "512"))
-    limit_bytes = limit_kb * 1024
+    limit_bytes = payload_limit_bytes()
 
     def _size(d: dict[str, Any]) -> int:
         return len(json.dumps(d, default=str).encode("utf-8"))
@@ -350,12 +350,21 @@ NAMESPACE_MODULES: dict[str, tuple[str, ...]] = {
 _OPTIONAL_NAMESPACES = frozenset({"symbolic"})
 
 
+@functools.cache
 def load_namespace(namespace: str) -> None:
     """네임스페이스 하나의 도구를 등록한다. 알 수 없는 이름이면 KeyError."""
     import importlib
 
     for module in NAMESPACE_MODULES[namespace]:
         importlib.import_module(module)
+
+
+def _ensure_namespace(namespace: str) -> None:
+    if namespace in NAMESPACE_MODULES:
+        load_namespace(namespace)
+
+
+REGISTRY.namespace_loader = _ensure_namespace
 
 
 def _load_modules() -> None:

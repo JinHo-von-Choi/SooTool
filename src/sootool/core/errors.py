@@ -104,6 +104,28 @@ class UnsafeDirectoryError(SooToolError):
     code = "unsafe_directory"
 
 
+class ResponseTooLargeError(SooToolError):
+    """계산 결과와 영수증을 함께 반환하기에 배치가 너무 크다."""
+
+    code = "response_too_large"
+
+    def __init__(self, actual_bytes: int, limit_bytes: int, *, partial: bool = False) -> None:
+        self.actual_bytes = actual_bytes
+        self.limit_bytes = limit_bytes
+        self.partial = partial
+        subject = "수집된 배치 항목이" if partial else "배치 응답이"
+        super().__init__(
+            f"{subject} {actual_bytes}바이트로 상한 {limit_bytes}바이트를 넘었습니다. "
+            "항목을 나누어 호출하세요."
+        )
+
+    def details(self) -> dict[str, Any]:
+        details: dict[str, Any] = {"limit_bytes": self.limit_bytes, "actual_bytes": self.actual_bytes}
+        if self.partial:
+            details["partial"] = True
+        return details
+
+
 class ToolTimeoutError(SooToolError):
     """호출 시간 예산을 초과했다."""
 

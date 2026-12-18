@@ -117,7 +117,7 @@ sootool call tax.kr_income --arg taxable_income=50000000 --arg year=2026 --forma
       "input_hash": "00da5199...",
       "result_hash": "d7a0ecfe...",
       "tool_version": "1.0.0",
-      "sootool_version": "0.3.1"
+      "sootool_version": "0.3.2"
     },
     "engine": "decimal"
   }
@@ -165,7 +165,9 @@ core.batch     독립 계산 N건을 병렬로             core.pipeline   앞 �
  최대 500건, 항목당 10초, 전체 60초              최대 50단계, 깊이 10, 단계당 2초, 전체 30초
 ```
 
-`core.batch`는 항목마다 성공, 오류, 시간 초과를 따로 기록하고 결과를 입력 순서대로 돌려준다. `core.pipeline`은 앞 단계가 실패하면 뒤 단계를 `skipped`로 표시하며, 실패한 지점부터 다시 돌리는 `core.pipeline_resume`(10분 보관)이 있다.
+`core.batch`는 항목마다 성공, 오류, 시간 초과를 따로 기록하고 결과를 입력 순서대로 돌려준다. 영수증을 포함한 응답이 기본 상한 512KiB를 넘으면 `response_too_large` 오류가 발생한다. 이때는 [항목을 나누어 호출한다](docs/sdk.md#배치-나누기).
+
+`core.pipeline`은 앞 단계가 실패하면 그 결과에 의존하는 단계를 `skipped`로 표시한다. 전체 시한이 지나면 실행 중인 단계는 `timeout`, 남은 단계는 `skipped`가 된다. `core.pipeline_resume`으로 실패한 지점부터 다시 실행할 수 있다(10분 보관).
 
 ```json
 {

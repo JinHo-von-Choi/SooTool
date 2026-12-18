@@ -7,13 +7,27 @@ import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date
+from decimal import (
+    ROUND_HALF_EVEN,
+    Context,
+    DivisionByZero,
+    InvalidOperation,
+    Overflow,
+    localcontext,
+)
 from typing import Any
 
 from sootool.core.errors import InvalidInputError
-from sootool.core.limits import validate_argument_sizes
+from sootool.core.limits import validate_argument_sizes, validate_batch_response
 from sootool.core.policy_context import policy_context
 
 log = logging.getLogger("sootool.core.registry")
+
+# 호출자가 바꿀 수 있는 decimal.DefaultContext와 독립된 원본을 호출마다 복사한다.
+_DECIMAL_CONTEXT = Context(
+    prec=50, rounding=ROUND_HALF_EVEN, Emin=-999999, Emax=999999,
+    capitals=1, clamp=0, flags=[], traps=[InvalidOperation, DivisionByZero, Overflow],
+)
 
 PostProcessor = Callable[[dict[str, Any], str], dict[str, Any]]
 
@@ -107,6 +121,7 @@ class ToolRegistry:
     def __init__(self) -> None:
         self._tools:           dict[str, ToolEntry]  = {}
         self._post_processors: list[PostProcessor]   = []
+        self.namespace_loader: Callable[[str], None] | None = None
 
     def tool(
         self,
@@ -144,12 +159,16 @@ class ToolRegistry:
     def list(self) -> list[ToolEntry]:
         return list(self._tools.values())
 
+    def lookup(self, full_name: str) -> ToolEntry | None:
+        """도메인 등록이 끝난 뒤 이름을 조회한다. 독립 레지스트리는 자체 도구만 사용한다."""
+        if self.namespace_loader is not None and isinstance(full_name, str):
+            self.namespace_loader(full_name.partition(".")[0])
+        return self._tools.get(full_name)
+
     def register_post_processor(self, fn: PostProcessor) -> None:
         """Register a post-processor applied to every invoke() result.
 
-        Post-processors are called only when the result is a dict containing
-        a "trace" key (ADR-011: result/trace are never modified; processors
-        must write exclusively to _meta).
+        Processors may add _meta to dictionary results, including batch and pipeline.
 
         Signature: fn(response: dict, tool_name: str) -> dict
         """
@@ -161,7 +180,7 @@ class ToolRegistry:
         다른 도구를 이름으로 호출하는 도구(core.batch, core.pipeline)가 쓰기 도구를 우회 실행하지
         못하게 하는 경계다. 이 경계가 있어 두 도구의 readOnlyHint 선언이 사실과 일치한다.
         """
-        entry = self._tools.get(full_name)
+        entry = self.lookup(full_name)
         if entry is None:
             raise KeyError(full_name)
         if not entry.read_only:
@@ -171,9 +190,9 @@ class ToolRegistry:
         return self.invoke(full_name, **kwargs)
 
     def invoke(self, full_name: str, **kwargs: Any) -> Any:
-        if full_name not in self._tools:
+        entry = self.lookup(full_name)
+        if entry is None:
             raise KeyError(full_name)
-        entry = self._tools[full_name]
         validate_argument_sizes(kwargs)
 
         # 정책 기반 도구의 공통 인자(as_of, include_proposed)는 도구 함수에 넘기지 않고 호출 범위의
@@ -200,22 +219,22 @@ class ToolRegistry:
         # frame's policy is restored in the finally block below.
         _INTEGRITY_CTX.policy_meta = None
         try:
-            with scope:
-                result = entry.fn(**kwargs)
-            # ADR-021: 모든 도구 응답에 _meta.integrity 를, ADR-015: 모든 도구 응답에
-            # _meta.hints 를 주입한다. 이전에는 "trace" 키 존재로 도구 결과를 판별했는데,
-            # core.batch / core.pipeline 응답에는 trace 키가 없어(결과 TypedDict 에 trace 가
-            # 없다) 봉투에 영수증과 힌트가 붙지 않았다. 도구 결과의 공통 기반은 ToolResult
-            # 이므로 dict 결과 전체를 후처리기 대상으로 삼는다.
-            if isinstance(result, dict):
-                for proc in self._post_processors:
-                    try:
-                        result = proc(result, full_name)
-                    except Exception:
-                        log.warning(
-                            "Post-processor %s failed for %s", proc, full_name, exc_info=True
-                        )
-            return result
+            # 호출자의 반올림·예외 설정을 상속하지 않고 워커마다 독립된 계산 환경을 쓴다.
+            with localcontext(_DECIMAL_CONTEXT):
+                with scope:
+                    result = entry.fn(**kwargs)
+                # ADR-015, ADR-021에 따라 trace가 없는 배치와 파이프라인에도 힌트와 영수증을 붙인다.
+                if isinstance(result, dict):
+                    for proc in self._post_processors:
+                        try:
+                            result = proc(result, full_name)
+                        except Exception:
+                            log.warning(
+                                "Post-processor %s failed for %s", proc, full_name, exc_info=True
+                            )
+                    if full_name == "core.batch":
+                        validate_batch_response(result)
+                return result
         finally:
             _INTEGRITY_CTX.inputs = prev_inputs
             _INTEGRITY_CTX.policy_meta = prev_policy

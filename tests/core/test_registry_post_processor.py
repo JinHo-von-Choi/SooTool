@@ -1,6 +1,7 @@
 """Tests for ToolRegistry.register_post_processor() and REGISTRY.invoke() chain."""
 from __future__ import annotations
 
+from decimal import Decimal, localcontext
 from typing import Any
 
 from sootool.core.registry import ToolRegistry
@@ -18,6 +19,20 @@ def _make_registry_with_tool() -> tuple[ToolRegistry, list[str]]:
 
 
 class TestPostProcessorRegistration:
+    def test_decimal_context_includes_post_processing(self) -> None:
+        registry, _ = _make_registry_with_tool()
+
+        def proc(resp, name):
+            return {**resp, "third": str(Decimal(1) / Decimal(3))}
+
+        registry.register_post_processor(proc)
+        with localcontext() as ctx:
+            ctx.prec = 7
+            ctx.clear_flags()
+            result = registry.invoke("t.op", x=3)
+            assert result["third"] == "0." + "3" * 50
+            assert not any(ctx.flags.values())
+
     def test_no_processor_returns_raw(self) -> None:
         r, _ = _make_registry_with_tool()
         result = r.invoke("t.op", x=3)

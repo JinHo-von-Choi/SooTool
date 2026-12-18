@@ -5,9 +5,11 @@
 """
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 import textwrap
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -38,6 +40,52 @@ def test_positional_and_keyword_arguments_both_work():
     assert sdk.core.sub("5", b="3")["result"] == "2"
 
 
+def test_sdk_arithmetic_has_the_same_precision_in_new_threads():
+    def calculate():
+        return (
+            sdk.core.add(["1" + "0" * 28, "1"])["result"],
+            sdk.core.div("1", "3")["result"],
+        )
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        assert calculate() == pool.submit(calculate).result() == (
+            "10000000000000000000000000001", "0." + "3" * 50,
+        )
+
+
+def _fresh_python(source: str, *args: str) -> None:
+    subprocess.run(  # noqa: S603
+        [sys.executable, "-c", textwrap.dedent(source), *args], cwd=_ROOT, check=True,
+    )
+
+
+def test_import_and_calls_preserve_the_callers_decimal_context():
+    _fresh_python("""
+        from decimal import DefaultContext, getcontext, Inexact, ROUND_DOWN
+        DefaultContext.traps[Inexact] = True
+        DefaultContext.Emax = 12
+        DefaultContext.Emin = -12
+        ctx = getcontext()
+        ctx.prec = 8
+        ctx.rounding = ROUND_DOWN
+        ctx.traps[Inexact] = True
+        original = repr(ctx)
+        from sootool.sdk import core
+        from sootool.core.errors import DivisionByZeroError
+        assert repr(getcontext()) == original
+        assert core.div("2", "3")["result"] == "0." + "6" * 49 + "7"
+        assert core.mul(["1E+12", "1E+12"])["result"] == "1E+24"
+        assert repr(getcontext()) == original
+        try:
+            core.div("1", "0")
+        except DivisionByZeroError:
+            pass
+        else:
+            raise AssertionError("missing division error")
+        assert repr(getcontext()) == original
+    """)
+
+
 def test_numbers_are_accepted_for_string_parameters_but_not_for_typed_ones():
     out = sdk.tax.kr_income(taxable_income=50_000_000, year=2026)
     assert out["tax"] == "6240000"
@@ -53,6 +101,58 @@ def test_floats_are_converted_and_reported():
 def test_nested_tool_arguments_are_not_coerced():
     out = sdk.core.batch(items=[{"id": "a", "tool": "tax.kr_income", "args": {"taxable_income": "50000000", "year": 2026}}])
     assert out["results"][0]["status"] == "ok"
+
+
+@pytest.mark.parametrize("first", ["batch", "pipeline", "explain", "compare", "solve_for", "verify"])
+def test_sdk_first_call_resolves_an_unloaded_domain(first):
+    receipt = sdk.tax.kr_income(taxable_income="50000000", year=2026)["_meta"]["integrity"]
+    _fresh_python("""
+        import json, sys
+        from sootool.sdk import core, sootool, tax
+        name, args = "tax.kr_income", {"taxable_income": "50000000", "year": 2026}
+        item = {"id": "a", "tool": name, "args": args}
+        assert "sootool.modules.tax" not in sys.modules
+        first = sys.argv[1]
+        if first == "batch":
+            items = [dict(item, id=str(i)) for i in range(16)]
+            out = core.batch(items)
+            assert out["count_ok"] == len(items), out["results"][0].get("error")
+            results = [r["result"] for r in out["results"]]
+        elif first == "pipeline":
+            results = [core.pipeline([item])["steps"]["a"]["result"]]
+        elif first == "explain":
+            assert core.explain(name, args)["result"]["tax"] == "6240000"
+        elif first == "compare":
+            assert core.compare(name, args, [{"name": "base"}], ["tax"])["baseline"]["tax"] == "6240000"
+        elif first == "solve_for":
+            out = core.solve_for(name, {"year": 2026}, "taxable_income", "tax", "6240000",
+                                 "40000000", "60000000", integer=True)
+            assert out["achieved"] == "6240000"
+        else:
+            assert sootool.verify_receipt(name, args, json.loads(sys.argv[2]))["valid"]
+        if first in ("batch", "pipeline"):
+            direct = tax.kr_income(**args)
+            for result in results:
+                assert result["tax"] == direct["tax"]
+                assert result["_meta"]["integrity"] == direct["_meta"]["integrity"]
+        assert "mcp" not in sys.modules
+    """, first, json.dumps(receipt))
+
+
+def test_sdk_oversized_batch_can_be_split_without_changing_receipts(monkeypatch):
+    monkeypatch.delenv("SOOTOOL_MAX_PAYLOAD_KB", raising=False)
+    args = {"taxable_income": "50000000", "year": 2026}
+    items = [{"id": str(i), "tool": "tax.kr_income", "args": args} for i in range(200)]
+    with pytest.raises(SooToolError) as caught:
+        sdk.core.batch(items)
+    assert caught.value.code == "response_too_large"
+    assert caught.value.details()["actual_bytes"] > 512 * 1024
+    direct = sdk.tax.kr_income(**args)
+    rows = [row for i in range(0, 200, 40) for row in sdk.core.batch(items[i:i+40])["results"]]
+    assert [r["id"] for r in rows] == [item["id"] for item in items]
+    for row in rows:
+        assert row["result"]["tax"] == direct["tax"]
+        assert row["result"]["_meta"]["integrity"] == direct["_meta"]["integrity"]
 
 
 def test_policy_arguments_are_available():

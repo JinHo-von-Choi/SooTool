@@ -20,6 +20,24 @@ def server() -> Any:
     return S.build_server()
 
 
+@pytest.mark.parametrize("profile", ["full", "lean"])
+def test_mcp_oversized_batch_is_a_structured_error(server, profile, monkeypatch):
+    from sootool.server import build_server
+
+    monkeypatch.setenv("SOOTOOL_MAX_PAYLOAD_KB", "1")
+    name = "core.batch"
+    args = {"items": [{"id": str(i), "tool": "core.add", "args": {"operands": ["1", "2"]}}
+                      for i in range(4)]}
+    if profile == "lean":
+        server = build_server(profile="lean")
+        name, args = "sootool.call", {"name": name, "arguments": args}
+    out = asyncio.run(server.call_tool(name, args))
+    assert out.is_error
+    error = out.structured_content["error"]
+    assert error["code"] == "response_too_large"
+    assert error["details"]["actual_bytes"] > error["details"]["limit_bytes"] == 1024
+
+
 def test_mcp_call_applies_integrity_stamp(server):
     out = _call(server, "core.add", {"operands": ["0.1", "0.2"]})
     assert out["result"] == "0.3"
